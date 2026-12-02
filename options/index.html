@@ -79,6 +79,17 @@
       </div>
     </section>
 
+    <section class="manual-add-panel">
+      <h2 id="backupTitle">页面备份</h2>
+      <p id="backupDesc">导出当前固定页面为 JSON 文件；扩展重装或更换加载路径导致页面丢失时，可用该文件恢复。</p>
+      <div class="manual-add-actions">
+        <p id="backupStatus" class="status" aria-live="polite"></p>
+        <button id="exportLinks" type="button">导出页面 JSON</button>
+        <button id="importLinks" type="button" class="primary">导入页面 JSON</button>
+        <input id="importLinksFile" type="file" accept="application/json,.json" hidden />
+      </div>
+    </section>
+
   </main>
 
   <script src="./options.js"></script>

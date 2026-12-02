@@ -1,4 +1,7 @@
 const STORAGE_KEY = "pinnedLinks";
+const LINKS_META_KEY = "pinnedLinks__meta";
+const LINKS_SHARD_PREFIX = "pinnedLinks__s";
+const LINKS_LOCAL_BACKUP_KEY = "pinnedLinksLocalBackupV1";
 const DEFAULT_ICON =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23e2e8f0'/%3E%3Cpath d='M18 22h28v20H18z' fill='%2394a3b8'/%3E%3Ccircle cx='26' cy='30' r='3' fill='%23e2e8f0'/%3E%3C/svg%3E";
 
@@ -21,6 +24,44 @@ void chrome.storage.local.get(SYNC_PREF_KEY).then((r) => {
 }).catch(() => {});
 function dataStorage() {
   return _syncEnabled ? chrome.storage.sync : chrome.storage.local;
+}
+
+async function readLinksCompat() {
+  try {
+    const area = dataStorage();
+    const all = await area.get([STORAGE_KEY, LINKS_META_KEY]);
+    const meta = all[LINKS_META_KEY];
+    if (meta && Number(meta.count) > 0) {
+      const keys = [];
+      for (let i = 0; i < Number(meta.count); i += 1) {
+        keys.push(LINKS_SHARD_PREFIX + i);
+      }
+      const shards = await area.get(keys);
+      const json = keys.map((key) => (typeof shards[key] === "string" ? shards[key] : "")).join("");
+      try {
+        const parsed = JSON.parse(json);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch {
+        // fall through to legacy key
+      }
+    }
+    if (Array.isArray(all[STORAGE_KEY])) {
+      return all[STORAGE_KEY];
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const local = await chrome.storage.local.get(LINKS_LOCAL_BACKUP_KEY);
+    if (Array.isArray(local[LINKS_LOCAL_BACKUP_KEY])) {
+      return local[LINKS_LOCAL_BACKUP_KEY];
+    }
+  } catch {
+    // ignore
+  }
+  return [];
 }
 
 let links = [];
@@ -178,18 +219,20 @@ function bindEvents() {
   // Listen to chrome.storage events
   if (typeof chrome !== "undefined" && chrome.storage) {
     chrome.storage.onChanged.addListener((changes, area) => {
-    if ((area !== "local" && area !== "sync") || !changes[STORAGE_KEY]) {
-      if (area === "local" && SYNC_PREF_KEY in changes) {
-        _syncEnabled = changes[SYNC_PREF_KEY].newValue !== false;
-      }
+    if (area !== "local" && area !== "sync") {
+      return;
+    }
+    if (area === "local" && SYNC_PREF_KEY in changes) {
+      _syncEnabled = changes[SYNC_PREF_KEY].newValue !== false;
+    }
+    if (!changes[STORAGE_KEY] && !changes[LINKS_META_KEY]) {
       return;
     }
 
-    const next = Array.isArray(changes[STORAGE_KEY].newValue)
-      ? changes[STORAGE_KEY].newValue
-      : [];
-    links = normalizeLinks(next);
-    renderLinks();
+    void readLinksCompat().then((next) => {
+      links = normalizeLinks(next);
+      renderLinks();
+    });
     });
   }
 
@@ -271,8 +314,8 @@ async function loadLinks() {
     return;
   }
 
-  const result = await dataStorage().get(STORAGE_KEY);
-  const raw = Array.isArray(result[STORAGE_KEY]) ? result[STORAGE_KEY] : [];
+  const result = await readLinksCompat();
+  const raw = Array.isArray(result) ? result : [];
   links = normalizeLinks(raw);
   renderLinks();
 }

@@ -10,6 +10,90 @@
   const DEFAULT_NO_MAIN_FRAME_REWRITE_HOSTS = ["qq.xx.com"];
   const DEFAULT_AUTO_HIDE_SITE_PATTERNS = ["(^|\\.)gemini\\.google\\.com$"];
 
+  const LINKS_STORAGE_KEY = "pinnedLinks";
+  const LINKS_META_KEY = "pinnedLinks__meta";
+  const LINKS_SHARD_PREFIX = "pinnedLinks__s";
+  const SYNC_ITEM_SOFT_LIMIT = 7000;
+
+  function splitJsonByBytes(json, limit) {
+    const encoder = new TextEncoder();
+    const shards = [];
+    let current = "";
+    let size = 0;
+    for (const ch of json) {
+      const bytes = encoder.encode(ch).length;
+      if (size + bytes > limit && current) {
+        shards.push(current);
+        current = "";
+        size = 0;
+      }
+      current += ch;
+      size += bytes;
+    }
+    if (current) {
+      shards.push(current);
+    }
+    return shards;
+  }
+
+  async function readLinksFromArea(area) {
+    const all = await area.get([LINKS_STORAGE_KEY, LINKS_META_KEY]);
+    const meta = all[LINKS_META_KEY];
+    if (meta && Number(meta.count) > 0) {
+      const keys = [];
+      for (let i = 0; i < Number(meta.count); i += 1) {
+        keys.push(LINKS_SHARD_PREFIX + i);
+      }
+      const shards = await area.get(keys);
+      const json = keys.map((key) => (typeof shards[key] === "string" ? shards[key] : "")).join("");
+      try {
+        const parsed = JSON.parse(json);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch {
+        // fall through to legacy key
+      }
+    }
+    return Array.isArray(all[LINKS_STORAGE_KEY]) ? all[LINKS_STORAGE_KEY] : [];
+  }
+
+  async function writeLinksToArea(area, list) {
+    const json = JSON.stringify(list);
+    const totalBytes = new TextEncoder().encode(json).length;
+    let staleKeys = [];
+    try {
+      const all = await area.get(null);
+      staleKeys = Object.keys(all).filter(
+        (key) => key === LINKS_STORAGE_KEY || key === LINKS_META_KEY || key.startsWith(LINKS_SHARD_PREFIX)
+      );
+    } catch {
+      // ignore
+    }
+    if (totalBytes <= SYNC_ITEM_SOFT_LIMIT) {
+      await area.set({ [LINKS_STORAGE_KEY]: list });
+      const toRemove = staleKeys.filter((key) => key === LINKS_META_KEY || key.startsWith(LINKS_SHARD_PREFIX));
+      if (toRemove.length > 0) {
+        await area.remove(toRemove);
+      }
+      return;
+    }
+    const shards = splitJsonByBytes(json, SYNC_ITEM_SOFT_LIMIT);
+    const payload = {};
+    shards.forEach((shard, index) => {
+      payload[LINKS_SHARD_PREFIX + index] = shard;
+    });
+    payload[LINKS_META_KEY] = { v: 1, count: shards.length, updatedAt: Date.now() };
+    await area.set(payload);
+    const kept = new Set(shards.map((_, index) => LINKS_SHARD_PREFIX + index));
+    const toRemove = staleKeys.filter(
+      (key) => key === LINKS_STORAGE_KEY || (key.startsWith(LINKS_SHARD_PREFIX) && !kept.has(key))
+    );
+    if (toRemove.length > 0) {
+      await area.remove(toRemove);
+    }
+  }
+
   const DEFAULT_SITE_FIX_RULES = [
     {
       id: "zashboard",
@@ -99,6 +183,10 @@
   const manualAddSubmitBtn = document.getElementById("manualAddSubmit");
   const syncToggleEl   = document.getElementById("syncToggle");
   const syncStatusEl   = document.getElementById("syncStatus");
+  const exportLinksBtn = document.getElementById("exportLinks");
+  const importLinksBtn = document.getElementById("importLinks");
+  const importLinksFileEl = document.getElementById("importLinksFile");
+  const backupStatusEl = document.getElementById("backupStatus");
 
   function t(key, substitutions, fallback = "") {
     try {
@@ -233,15 +321,20 @@
   }
 
   async function migrateToArea(fromArea, toArea) {
-    const data = await fromArea.get(SYNC_DATA_KEYS);
+    const nonLinkKeys = SYNC_DATA_KEYS.filter((key) => key !== LINKS_STORAGE_KEY);
+    const data = await fromArea.get(nonLinkKeys);
     const toSet = {};
-    for (const key of SYNC_DATA_KEYS) {
+    for (const key of nonLinkKeys) {
       if (key in data) {
         toSet[key] = data[key];
       }
     }
     if (Object.keys(toSet).length > 0) {
       await toArea.set(toSet);
+    }
+    const links = await readLinksFromArea(fromArea);
+    if (links.length > 0) {
+      await writeLinksToArea(toArea, links);
     }
   }
 
@@ -876,6 +969,78 @@
   manualAddSubmitBtn.addEventListener("click", () => {
     void addManualPinnedLink();
   });
+
+  function setBackupStatus(text, type) {
+    if (!backupStatusEl) { return; }
+    backupStatusEl.textContent = String(text || "");
+    backupStatusEl.classList.remove("ok", "error");
+    if (type) { backupStatusEl.classList.add(type); }
+  }
+
+  async function exportPinnedLinks() {
+    try {
+      const links = await readLinksFromArea(dataStorage());
+      const blob = new Blob([JSON.stringify(links, null, 1)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `MiniWeb-pages-${stamp}.json`;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setBackupStatus(t("optionsExportDone", [String(links.length)], `已导出 ${links.length} 个页面`), "ok");
+    } catch (error) {
+      setBackupStatus(t("optionsExportFailed", [String(error?.message || error)], `导出失败：${String(error?.message || error)}`), "error");
+    }
+  }
+
+  async function importPinnedLinks(file) {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.pinnedLinks) ? parsed.pinnedLinks : null);
+      if (!list) { throw new Error(t("optionsJsonMustArray", undefined, "必须是数组")); }
+      const cleaned = list
+        .filter((item) => item && typeof item.url === "string" && /^https?:\/\//.test(item.url))
+        .map((item) => ({
+          id: String(item.id || ("link_" + Math.random().toString(36).slice(2, 8))),
+          title: String(item.title || item.url).slice(0, 180),
+          url: String(item.url),
+          faviconUrl: (() => {
+            try {
+              const base = chrome.runtime.getURL("/_favicon/");
+              const query = new URLSearchParams({ pageUrl: String(item.url), size: "32" });
+              return `${base}?${query.toString()}`;
+            } catch {
+              return "";
+            }
+          })(),
+          createdAt: Number(item.createdAt) || Date.now()
+        }));
+      if (cleaned.length === 0) { throw new Error(t("optionsImportEmpty", undefined, "文件中没有有效页面")); }
+      await writeLinksToArea(dataStorage(), cleaned);
+      try {
+        await chrome.storage.local.set({ pinnedLinksLocalBackupV1: cleaned });
+      } catch {
+        // ignore
+      }
+      setBackupStatus(t("optionsImportDone", [String(cleaned.length)], `已恢复 ${cleaned.length} 个页面`), "ok");
+    } catch (error) {
+      setBackupStatus(t("optionsImportFailed", [String(error?.message || error)], `导入失败：${String(error?.message || error)}`), "error");
+    }
+  }
+
+  if (exportLinksBtn) {
+    exportLinksBtn.addEventListener("click", () => { void exportPinnedLinks(); });
+  }
+  if (importLinksBtn && importLinksFileEl) {
+    importLinksBtn.addEventListener("click", () => { importLinksFileEl.click(); });
+    importLinksFileEl.addEventListener("change", () => {
+      const file = importLinksFileEl.files && importLinksFileEl.files[0];
+      if (file) { void importPinnedLinks(file); }
+      importLinksFileEl.value = "";
+    });
+  }
   manualAddUrlEl.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();

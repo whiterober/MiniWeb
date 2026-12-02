@@ -42,6 +42,149 @@ function dataStorage() {
   return _syncEnabled ? chrome.storage.sync : chrome.storage.local;
 }
 
+const LINKS_META_KEY = "pinnedLinks__meta";
+const LINKS_SHARD_PREFIX = "pinnedLinks__s";
+const LINKS_LOCAL_BACKUP_KEY = "pinnedLinksLocalBackupV1";
+const LINKS_STORAGE_ERROR_KEY = "pinnedLinksStorageErrorV1";
+// chrome.storage.sync 单条上限 8192 字节，留出 key 开销余量
+const SYNC_ITEM_SOFT_LIMIT = 7000;
+
+function splitJsonByBytes(json, limit) {
+  const encoder = new TextEncoder();
+  const shards = [];
+  let current = "";
+  let size = 0;
+  for (const ch of json) {
+    const bytes = encoder.encode(ch).length;
+    if (size + bytes > limit && current) {
+      shards.push(current);
+      current = "";
+      size = 0;
+    }
+    current += ch;
+    size += bytes;
+  }
+  if (current) {
+    shards.push(current);
+  }
+  return shards;
+}
+
+async function readLinksFromArea(area) {
+  const all = await area.get([STORAGE_KEY, LINKS_META_KEY]);
+  const meta = all[LINKS_META_KEY];
+  if (meta && Number(meta.count) > 0) {
+    const keys = [];
+    for (let i = 0; i < Number(meta.count); i += 1) {
+      keys.push(LINKS_SHARD_PREFIX + i);
+    }
+    const shards = await area.get(keys);
+    const json = keys.map((key) => (typeof shards[key] === "string" ? shards[key] : "")).join("");
+    try {
+      const parsed = JSON.parse(json);
+      if (Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // fall through to legacy key
+    }
+  }
+  const legacy = all[STORAGE_KEY];
+  return Array.isArray(legacy) ? legacy : [];
+}
+
+async function writeLinksToArea(area, list) {
+  const json = JSON.stringify(list);
+  const totalBytes = new TextEncoder().encode(json).length;
+  let staleKeys = [];
+  try {
+    const all = await area.get(null);
+    staleKeys = Object.keys(all).filter(
+      (key) => key === STORAGE_KEY || key === LINKS_META_KEY || key.startsWith(LINKS_SHARD_PREFIX)
+    );
+  } catch {
+    // ignore
+  }
+
+  if (totalBytes <= SYNC_ITEM_SOFT_LIMIT) {
+    await area.set({ [STORAGE_KEY]: list });
+    const toRemove = staleKeys.filter((key) => key === LINKS_META_KEY || key.startsWith(LINKS_SHARD_PREFIX));
+    if (toRemove.length > 0) {
+      await area.remove(toRemove);
+    }
+    return;
+  }
+
+  const shards = splitJsonByBytes(json, SYNC_ITEM_SOFT_LIMIT);
+  const payload = {};
+  shards.forEach((shard, index) => {
+    payload[LINKS_SHARD_PREFIX + index] = shard;
+  });
+  payload[LINKS_META_KEY] = { v: 1, count: shards.length, updatedAt: Date.now() };
+  await area.set(payload);
+  const kept = new Set(shards.map((_, index) => LINKS_SHARD_PREFIX + index));
+  const toRemove = staleKeys.filter(
+    (key) => key === STORAGE_KEY || (key.startsWith(LINKS_SHARD_PREFIX) && !kept.has(key))
+  );
+  if (toRemove.length > 0) {
+    await area.remove(toRemove);
+  }
+}
+
+async function readPinnedLinks() {
+  try {
+    const links = await readLinksFromArea(dataStorage());
+    if (links.length > 0) {
+      return links;
+    }
+    if (_syncEnabled) {
+      const backup = await chrome.storage.local.get(LINKS_LOCAL_BACKUP_KEY);
+      if (Array.isArray(backup[LINKS_LOCAL_BACKUP_KEY]) && backup[LINKS_LOCAL_BACKUP_KEY].length > 0) {
+        return backup[LINKS_LOCAL_BACKUP_KEY];
+      }
+    }
+    return links;
+  } catch {
+    return [];
+  }
+}
+
+async function raiseLinksStorageWarning(err) {
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: "#f87171" });
+    await chrome.action.setBadgeText({ text: "!" });
+    await chrome.storage.local.set({ [LINKS_STORAGE_ERROR_KEY]: String(err?.message || err) });
+  } catch {
+    // ignore
+  }
+}
+
+async function clearLinksStorageWarning() {
+  try {
+    await chrome.action.setBadgeText({ text: "" });
+    await chrome.storage.local.remove(LINKS_STORAGE_ERROR_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+async function writePinnedLinks(list) {
+  try {
+    await writeLinksToArea(dataStorage(), list);
+    await chrome.storage.local.set({ [LINKS_LOCAL_BACKUP_KEY]: list });
+    await clearLinksStorageWarning();
+  } catch (err) {
+    // 主存储写入失败时，至少保住本地副本并让用户看到告警
+    try {
+      await chrome.storage.local.set({ [LINKS_LOCAL_BACKUP_KEY]: list });
+    } catch {
+      // ignore
+    }
+    await raiseLinksStorageWarning(err);
+    throw err;
+  }
+}
+
 /**
  * 首次运行迁移：樼测是否是第一次使用新版本（syncEnabledV1 在 local 里不存在），
  * 若是则把 local 中的数据一次性推到 sync，然后写入标记防止重复运行。
@@ -52,9 +195,10 @@ async function runFirstRunSyncMigration() {
     if (SYNC_PREF_KEY in pref) {
       return; // 已迁移过，跳过
     }
-    const localData = await chrome.storage.local.get(SYNC_DATA_KEYS);
+    const nonLinkKeys = SYNC_DATA_KEYS.filter((key) => key !== STORAGE_KEY);
+    const localData = await chrome.storage.local.get(nonLinkKeys);
     const toSync = {};
-    for (const key of SYNC_DATA_KEYS) {
+    for (const key of nonLinkKeys) {
       if (key in localData) {
         toSync[key] = localData[key];
       }
@@ -62,6 +206,11 @@ async function runFirstRunSyncMigration() {
     if (Object.keys(toSync).length > 0) {
       await chrome.storage.sync.set(toSync);
       swLog("[MiniWeb][SW] First-run migration: pushed", Object.keys(toSync), "to sync");
+    }
+    const localLinks = await readLinksFromArea(chrome.storage.local).catch(() => []);
+    if (localLinks.length > 0) {
+      await writeLinksToArea(chrome.storage.sync, localLinks);
+      swLog("[MiniWeb][SW] First-run migration: pushed pinnedLinks", localLinks.length);
     }
     await chrome.storage.local.set({ [SYNC_PREF_KEY]: true });
     _syncEnabled = true;
@@ -293,9 +442,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
     _syncEnabled = changes[SYNC_PREF_KEY].newValue !== false;
   }
 
-  if (changes[STORAGE_KEY]) {
-    const links = Array.isArray(changes[STORAGE_KEY].newValue) ? changes[STORAGE_KEY].newValue : [];
-    actionDefaultTargetCache = getFirstPinableUrl(links) || ACTION_DEFAULT_TARGET_FALLBACK;
+  if (changes[STORAGE_KEY] || changes[LINKS_META_KEY]) {
+    void readPinnedLinks().then((links) => {
+      actionDefaultTargetCache = getFirstPinableUrl(links) || ACTION_DEFAULT_TARGET_FALLBACK;
+    });
   }
 });
 
@@ -319,11 +469,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message?.type === "miniweb-get-links") {
-    void dataStorage().get(STORAGE_KEY)
-      .then((result) => {
-        const links = Array.isArray(result[STORAGE_KEY]) ? result[STORAGE_KEY] : [];
-        sendResponse(links);
-      })
+    void readPinnedLinks()
+      .then((links) => sendResponse(links))
       .catch(() => sendResponse([]));
     return true;
   }
@@ -1444,8 +1591,7 @@ async function resolveActionClickTarget(tab) {
 }
 
 async function getActionDefaultTargetUrl() {
-  const current = await dataStorage().get(STORAGE_KEY);
-  const links = Array.isArray(current[STORAGE_KEY]) ? current[STORAGE_KEY] : [];
+  const links = await readPinnedLinks();
   return getFirstPinableUrl(links) || ACTION_DEFAULT_TARGET_FALLBACK;
 }
 
@@ -1893,13 +2039,12 @@ async function pinCurrentPage(tab) {
     createdAt
   };
 
-  const current = await dataStorage().get(STORAGE_KEY);
-  const links = Array.isArray(current[STORAGE_KEY]) ? current[STORAGE_KEY] : [];
+  const links = await readPinnedLinks();
 
   const withoutSame = links.filter((item) => item && item.url !== record.url);
   withoutSame.push(record);
 
-  await dataStorage().set({ [STORAGE_KEY]: withoutSame });
+  await writePinnedLinks(withoutSame);
   actionDefaultTargetCache = getFirstPinableUrl(withoutSame) || ACTION_DEFAULT_TARGET_FALLBACK;
   return { ok: true };
 }
@@ -1960,25 +2105,22 @@ async function showPageToast(tabId, message, isError) {
 }
 
 async function upsertPinnedLink(record) {
-  const current = await dataStorage().get(STORAGE_KEY);
-  const links = Array.isArray(current[STORAGE_KEY]) ? current[STORAGE_KEY] : [];
+  const links = await readPinnedLinks();
   const withoutSame = links.filter((item) => item && item.url !== record.url);
   withoutSame.push(record);
-  await dataStorage().set({ [STORAGE_KEY]: withoutSame });
+  await writePinnedLinks(withoutSame);
   return withoutSame;
 }
 
 async function deletePinnedLinkByUrl(url) {
-  const current = await dataStorage().get(STORAGE_KEY);
-  const links = Array.isArray(current[STORAGE_KEY]) ? current[STORAGE_KEY] : [];
+  const links = await readPinnedLinks();
   const next = links.filter((item) => item && item.url !== url);
-  await dataStorage().set({ [STORAGE_KEY]: next });
+  await writePinnedLinks(next);
   return next;
 }
 
 async function reorderPinnedLinksByUrls(orderedUrls) {
-  const current = await dataStorage().get(STORAGE_KEY);
-  const links = Array.isArray(current[STORAGE_KEY]) ? current[STORAGE_KEY] : [];
+  const links = await readPinnedLinks();
   const linkByUrl = new Map();
 
   for (const item of links) {
@@ -2011,7 +2153,7 @@ async function reorderPinnedLinksByUrls(orderedUrls) {
     next.push(item);
   }
 
-  await dataStorage().set({ [STORAGE_KEY]: next });
+  await writePinnedLinks(next);
   return next;
 }
 

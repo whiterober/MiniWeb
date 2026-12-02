@@ -951,6 +951,10 @@
       _syncEnabled = changes[SYNC_PREF_KEY].newValue !== false;
     }
 
+    if (!changes?.pinnedLinks && (changes?.pinnedLinks__meta || changes?.pinnedLinks__s0)) {
+      void reloadLinks(iconWrap, { useCache: false });
+    }
+
     if (changes?.pinnedLinks) {
       const oldLinks = Array.isArray(changes.pinnedLinks.oldValue) ? changes.pinnedLinks.oldValue : [];
       const newLinks = Array.isArray(changes.pinnedLinks.newValue) ? changes.pinnedLinks.newValue : [];
