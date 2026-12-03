@@ -11,7 +11,7 @@
 
   "popupMainAria": { "message": "MiniWeb native strip" },
   "popupActionStripAria": { "message": "Quick actions" },
-  "popupSwitchPipTitle": { "message": "Switch to PiP" },
+  "popupSwitchPipTitle": { "message": "Switch to mini window" },
   "popupPinCurrentTitle": { "message": "Pin current page" },
   "popupDeleteCurrentTitle": { "message": "Delete current page" },
   "popupIconsStripAria": { "message": "Pinned links" },

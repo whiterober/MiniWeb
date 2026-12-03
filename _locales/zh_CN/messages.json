@@ -11,7 +11,7 @@
 
   "popupMainAria": { "message": "MiniWeb 原生横栏" },
   "popupActionStripAria": { "message": "快捷操作" },
-  "popupSwitchPipTitle": { "message": "切到 PiP" },
+  "popupSwitchPipTitle": { "message": "切到小窗" },
   "popupPinCurrentTitle": { "message": "加入当前页" },
   "popupDeleteCurrentTitle": { "message": "删除当前页" },
   "popupIconsStripAria": { "message": "已固定链接" },

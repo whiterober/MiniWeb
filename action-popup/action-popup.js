@@ -34,7 +34,7 @@
     if (actionStrip) actionStrip.setAttribute("aria-label", t("popupActionStripAria", undefined, "快捷操作"));
     if (iconsStrip) iconsStrip.setAttribute("aria-label", t("popupIconsStripAria", undefined, "已固定链接"));
 
-    switchPipBtn.title = t("popupSwitchPipTitle", undefined, "切到 PiP");
+    switchPipBtn.title = t("popupSwitchPipTitle", undefined, "切到小窗");
     pinCurrentBtn.title = t("popupPinCurrentTitle", undefined, "加入当前页");
     deleteCurrentBtn.title = t("popupDeleteCurrentTitle", undefined, "删除当前页");
 
@@ -141,7 +141,7 @@
       const active = await getActiveTab();
       const fallback = linksCache.find((item) => typeof item?.url === "string" && item.url);
       const targetUrl = String(active?.url || fallback?.url || "");
-      const response = await sendMessage({ type: "miniweb-action-open-pip-target", url: targetUrl });
+      const response = await sendMessage({ type: "miniweb-action-open-popup-target", url: targetUrl });
       if (!response || response.ok !== true) {
         throw new Error(response?.error || "open pip failed");
       }

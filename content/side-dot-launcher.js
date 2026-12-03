@@ -154,6 +154,7 @@
   let activeSiteFixRule = findActiveSiteFixRule(siteFixRules);
 
   let links = [];
+  let activeDragSourceUrl = "";
   let expanded = true;
   let linksFingerprint = "";
   let scrollButtonsRafId = 0;
@@ -915,18 +916,20 @@
     setupAutoHide();
   });
 
-  chrome.runtime.onMessage.addListener((message) => {
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "miniweb-side-dot-health-check") {
-      return {
+      sendResponse({
         ok: true,
         mode: "popup-overlay",
         expanded,
         dockAutoHidden
-      };
+      });
+      return false;
     }
 
     if (message?.type === "miniweb-side-dot-collapse") {
       setExpanded(false);
+      sendResponse({ ok: true });
       return false;
     }
 
@@ -936,7 +939,8 @@
       } else {
         setExpanded(!expanded);
       }
-      return { ok: true, expanded };
+      sendResponse({ ok: true, expanded });
+      return false;
     }
 
     return false;
@@ -951,7 +955,9 @@
       _syncEnabled = changes[SYNC_PREF_KEY].newValue !== false;
     }
 
-    if (!changes?.pinnedLinks && (changes?.pinnedLinks__meta || changes?.pinnedLinks__s0)) {
+    const shardChanged = Object.keys(changes || {}).some((key) => key.startsWith("pinnedLinks__"));
+
+    if (!changes?.pinnedLinks && shardChanged) {
       void reloadLinks(iconWrap, { useCache: false });
     }
 
@@ -1314,7 +1320,9 @@
       siteFixScanScheduled = true;
       requestAnimationFrame(() => {
         siteFixScanScheduled = false;
-        injectSiteFixStyles(rule);
+        if (activeSiteFixRule) {
+          injectSiteFixStyles(activeSiteFixRule);
+        }
       });
     });
     siteFixObserver.observe(document.documentElement || document, {
@@ -1460,7 +1468,7 @@
   }
 
   function syncDockPositionForSiteFix() {
-    dock.style.position = activeSiteFixRule && activeSiteFixRule.forceFloating ? "fixed" : activeSiteFixRule ? "fixed" : "sticky";
+    dock.style.position = activeSiteFixRule ? "fixed" : "sticky";
   }
 
   function applySiteFixRulesConfig(configValue) {
@@ -1645,8 +1653,11 @@
     }
   }
 
+  let reloadLinksSeq = 0;
+
   async function reloadLinks(iconWrapEl, options = {}) {
     const useCache = options.useCache !== false;
+    const seq = ++reloadLinksSeq;
     let renderedFromCache = false;
 
     if (useCache) {
@@ -1664,7 +1675,14 @@
       const allLinks = await sendMessageAsync({ type: "miniweb-get-links" });
       nextLinks = normalizeLinks(Array.isArray(allLinks) ? allLinks : []);
     } catch {
-      nextLinks = [];
+      // Fetch failed: keep the current list instead of wiping UI and cache.
+      return;
+    }
+
+    if (seq !== reloadLinksSeq) {
+      // A newer reload started while this one was in flight; drop the stale result
+      // so it cannot overwrite a fresher order.
+      return;
     }
 
     const nextFingerprint = createLinksFingerprint(nextLinks);
@@ -1679,7 +1697,45 @@
     saveLinksCache(nextLinks);
   }
 
+  function bindIconWrapDrop(iconWrapEl) {
+    if (iconWrapEl.__miniwebDropBound) {
+      return;
+    }
+    iconWrapEl.__miniwebDropBound = true;
+
+    iconWrapEl.addEventListener("dragover", (event) => {
+      event.preventDefault();
+    });
+
+    iconWrapEl.addEventListener("drop", (event) => {
+      // Buttons handle their own drops (they call preventDefault); only handle
+      // drops that land on the 6px gaps or empty space between icons here.
+      if (event.defaultPrevented) {
+        return;
+      }
+      const sourceUrl = activeDragSourceUrl || String(event.dataTransfer?.getData("text/plain") || "");
+      if (!sourceUrl) {
+        return;
+      }
+      const fromIndex = links.findIndex((item) => item.url === sourceUrl);
+      if (fromIndex < 0 || fromIndex === links.length - 1) {
+        return;
+      }
+      const next = links.slice();
+      const [moved] = next.splice(fromIndex, 1);
+      next.push(moved);
+      links = next;
+      renderLinks(iconWrapEl, links);
+      linksFingerprint = createLinksFingerprint(links);
+      saveLinksCache(links);
+      void persistReorderedLinks().then((result) => {
+        adoptServerOrderIfDifferent(iconWrapEl, result);
+      });
+    });
+  }
+
   function renderLinks(iconWrapEl, list) {
+    bindIconWrapDrop(iconWrapEl);
     iconWrapEl.textContent = "";
     iconWrapEl.appendChild(dropIndicator);
 
@@ -1702,8 +1758,6 @@
       scheduleScrollButtonsUpdate();
       return;
     }
-
-    let dragSourceUrl = "";
 
     const hideDropIndicator = () => {
       dropIndicator.style.opacity = "0";
@@ -1751,6 +1805,10 @@
       let index = 0;
       img.src = candidates[index] || DEFAULT_ICON;
       img.addEventListener("error", () => {
+        // Stop at the last candidate (the default icon) to avoid a reload loop.
+        if (index >= candidates.length - 1) {
+          return;
+        }
         index += 1;
         img.src = candidates[index] || DEFAULT_ICON;
       });
@@ -1831,17 +1889,10 @@
       });
 
       btn.addEventListener("dragstart", (event) => {
-        const moved = Math.hypot((event.clientX || 0) - pointerDownX, (event.clientY || 0) - pointerDownY);
-        const heldMs = pointerDownAt ? Date.now() - pointerDownAt : 0;
-        if (!dragArmed && (moved >= DRAG_ARM_MOVE_PX || heldMs >= DRAG_ARM_HOLD_MS)) {
-          dragArmed = true;
-        }
-        if (!dragArmed) {
-          event.preventDefault();
-          return;
-        }
+        // Always allow dragging: the previous 4px/120ms gate was effectively bypassed
+        // anyway because dragstart coordinates are unreliable across browsers.
         suppressClickUntil = Date.now() + 250;
-        dragSourceUrl = link.url;
+        activeDragSourceUrl = link.url;
         if (event.dataTransfer) {
           event.dataTransfer.effectAllowed = "move";
           event.dataTransfer.setData("text/plain", link.url);
@@ -1864,7 +1915,7 @@
         event.preventDefault();
         const rect = btn.getBoundingClientRect();
         const placeAfter = event.clientX > rect.left + rect.width / 2;
-        const sourceUrl = dragSourceUrl || String(event.dataTransfer?.getData("text/plain") || "");
+        const sourceUrl = activeDragSourceUrl || String(event.dataTransfer?.getData("text/plain") || "");
         if (!sourceUrl || sourceUrl === link.url) {
           hideDropIndicator();
           return;
@@ -1877,7 +1928,9 @@
         renderLinks(iconWrapEl, links);
         linksFingerprint = createLinksFingerprint(links);
         saveLinksCache(links);
-        void persistReorderedLinks();
+        void persistReorderedLinks().then((result) => {
+          adoptServerOrderIfDifferent(iconWrapEl, result);
+        });
       });
 
       btn.addEventListener("dragend", () => {
@@ -1889,6 +1942,7 @@
           btn.style.borderColor = "transparent";
           btn.style.background = "transparent";
         }
+        activeDragSourceUrl = "";
         hideDropIndicator();
         resetDragIntent();
       });
@@ -2033,13 +2087,40 @@
   async function persistReorderedLinks() {
     const orderedUrls = links.map((item) => item.url).filter((url) => /^https?:\/\//.test(url));
     if (orderedUrls.length === 0) {
-      return;
+      return null;
     }
 
-    await sendMessageAsync({
+    const result = await sendMessageAsync({
       type: "miniweb-overlay-reorder-links",
       orderedUrls
     }).catch(() => null);
+
+    if (!result?.ok) {
+      void sendMessageAsync({
+        type: "miniweb-show-toast",
+        message: t("sideReorderSaveFailed", undefined, "顺序已暂存在本地，但云端同步失败（可能是云同步配额已满）"),
+        isError: true
+      }).catch(() => null);
+      return null;
+    }
+
+    return result;
+  }
+
+  function adoptServerOrderIfDifferent(iconWrapEl, result) {
+    if (!Array.isArray(result?.links)) {
+      return;
+    }
+    const serverLinks = normalizeLinks(result.links);
+    const serverUrls = serverLinks.map((item) => item.url);
+    const localUrls = links.map((item) => item.url);
+    if (JSON.stringify(serverUrls) === JSON.stringify(localUrls)) {
+      return;
+    }
+    links = serverLinks;
+    renderLinks(iconWrapEl, links);
+    linksFingerprint = createLinksFingerprint(links);
+    saveLinksCache(links);
   }
 
   function createLinksFingerprint(list) {
@@ -2234,7 +2315,8 @@
       iconWrap.scrollLeft = newBtn.offsetLeft;
       updateScrollButtons();
     }
-    void openPopupByUrl(url);
+    // Opening the popup is handled by the storage.onChanged "addedLink" branch;
+    // calling openPopupByUrl here as well caused a double open.
   }
 
   async function deleteCurrentPage() {

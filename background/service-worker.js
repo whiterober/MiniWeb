@@ -1,8 +1,4 @@
-const MENU_ROOT = "miniweb-root";
-const MENU_OPEN_POPUP = "miniweb-open-popup";
 const MENU_PIN_PAGE = "miniweb-pin-page";
-const MENU_ACTION_MODE_ROOT = "miniweb-action-mode-root";
-const MENU_ACTION_MODE_POPUP = "miniweb-action-mode-popup";
 const STORAGE_KEY = "pinnedLinks";
 const OVERLAY_ENABLED_KEY = "overlayEnabled";
 const EMBED_RULE_HOSTS_KEY = "embedRuleHosts";
@@ -22,9 +18,16 @@ const MODE_POPUP = "popup";
 const ENABLE_VERBOSE_LOGS = false;
 
 let _syncEnabled = true;
-void chrome.storage.local.get(SYNC_PREF_KEY).then((r) => {
-  if (SYNC_PREF_KEY in r) { _syncEnabled = r[SYNC_PREF_KEY] !== false; }
-}).catch(() => {});
+let _syncPrefReady = null;
+function ensureSyncPrefLoaded() {
+  if (!_syncPrefReady) {
+    _syncPrefReady = chrome.storage.local.get(SYNC_PREF_KEY).then((r) => {
+      if (SYNC_PREF_KEY in r) { _syncEnabled = r[SYNC_PREF_KEY] !== false; }
+    }).catch(() => {});
+  }
+  return _syncPrefReady;
+}
+void ensureSyncPrefLoaded();
 
 function swLog(...args) {
   if (ENABLE_VERBOSE_LOGS) {
@@ -45,9 +48,25 @@ function dataStorage() {
 const LINKS_META_KEY = "pinnedLinks__meta";
 const LINKS_SHARD_PREFIX = "pinnedLinks__s";
 const LINKS_LOCAL_BACKUP_KEY = "pinnedLinksLocalBackupV1";
+const LINKS_LOCAL_BACKUP_META_KEY = "pinnedLinksLocalBackupMetaV1";
+const LINKS_SYNC_UPDATED_AT_KEY = "pinnedLinksSyncUpdatedAtV1";
 const LINKS_STORAGE_ERROR_KEY = "pinnedLinksStorageErrorV1";
 // chrome.storage.sync 单条上限 8192 字节，留出 key 开销余量
 const SYNC_ITEM_SOFT_LIMIT = 7000;
+const MAX_EMBED_RULE_HOSTS = 200;
+// Common multi-label public suffixes; without this the "root domain" of
+// a.b.co.uk would be co.uk and DNR rules would cover the whole public suffix.
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp",
+  "com.hk", "org.hk", "net.hk", "edu.hk", "gov.hk",
+  "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw",
+  "com.sg", "edu.sg", "gov.sg", "com.my", "com.br", "com.mx",
+  "github.io", "gitlab.io", "pages.dev", "vercel.app", "netlify.app",
+  "herokuapp.com", "azurewebsites.net", "cloudfront.net"
+]);
 
 function splitJsonByBytes(json, limit) {
   const encoder = new TextEncoder();
@@ -93,7 +112,7 @@ async function readLinksFromArea(area) {
   return Array.isArray(legacy) ? legacy : [];
 }
 
-async function writeLinksToArea(area, list) {
+async function writeLinksToArea(area, list, updatedAt = Date.now()) {
   const json = JSON.stringify(list);
   const totalBytes = new TextEncoder().encode(json).length;
   let staleKeys = [];
@@ -107,7 +126,7 @@ async function writeLinksToArea(area, list) {
   }
 
   if (totalBytes <= SYNC_ITEM_SOFT_LIMIT) {
-    await area.set({ [STORAGE_KEY]: list });
+    await area.set({ [STORAGE_KEY]: list, [LINKS_SYNC_UPDATED_AT_KEY]: updatedAt });
     const toRemove = staleKeys.filter((key) => key === LINKS_META_KEY || key.startsWith(LINKS_SHARD_PREFIX));
     if (toRemove.length > 0) {
       await area.remove(toRemove);
@@ -120,7 +139,8 @@ async function writeLinksToArea(area, list) {
   shards.forEach((shard, index) => {
     payload[LINKS_SHARD_PREFIX + index] = shard;
   });
-  payload[LINKS_META_KEY] = { v: 1, count: shards.length, updatedAt: Date.now() };
+  payload[LINKS_META_KEY] = { v: 1, count: shards.length, updatedAt };
+  payload[LINKS_SYNC_UPDATED_AT_KEY] = updatedAt;
   await area.set(payload);
   const kept = new Set(shards.map((_, index) => LINKS_SHARD_PREFIX + index));
   const toRemove = staleKeys.filter(
@@ -131,19 +151,41 @@ async function writeLinksToArea(area, list) {
   }
 }
 
-async function readPinnedLinks() {
+async function readLinksAreaUpdatedAt(area) {
   try {
-    const links = await readLinksFromArea(dataStorage());
-    if (links.length > 0) {
-      return links;
+    const stored = await area.get(LINKS_SYNC_UPDATED_AT_KEY);
+    const value = Number(stored?.[LINKS_SYNC_UPDATED_AT_KEY] || 0);
+    return Number.isFinite(value) ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function readPinnedLinks() {
+  await ensureSyncPrefLoaded();
+  try {
+    const area = dataStorage();
+    const localStored = await chrome.storage.local
+      .get([LINKS_LOCAL_BACKUP_KEY, LINKS_LOCAL_BACKUP_META_KEY])
+      .catch(() => ({}));
+    const syncLinks = await readLinksFromArea(area).catch(() => []);
+    const syncAt = await readLinksAreaUpdatedAt(area);
+
+    const localLinks = Array.isArray(localStored?.[LINKS_LOCAL_BACKUP_KEY])
+      ? localStored[LINKS_LOCAL_BACKUP_KEY]
+      : [];
+    const localAt = Number(localStored?.[LINKS_LOCAL_BACKUP_META_KEY] || 0);
+
+    // Local backup is written first and never fails on quota. Prefer it when it is at
+    // least as new as the remote copy, so a failed sync write cannot resurrect old order.
+    // Note: localAt (not list length) decides — an intentional empty list must win too.
+    if (localAt > 0 && localAt >= syncAt) {
+      return localLinks;
     }
-    if (_syncEnabled) {
-      const backup = await chrome.storage.local.get(LINKS_LOCAL_BACKUP_KEY);
-      if (Array.isArray(backup[LINKS_LOCAL_BACKUP_KEY]) && backup[LINKS_LOCAL_BACKUP_KEY].length > 0) {
-        return backup[LINKS_LOCAL_BACKUP_KEY];
-      }
+    if (syncLinks.length > 0) {
+      return syncLinks;
     }
-    return links;
+    return localLinks;
   } catch {
     return [];
   }
@@ -169,17 +211,23 @@ async function clearLinksStorageWarning() {
 }
 
 async function writePinnedLinks(list) {
+  await ensureSyncPrefLoaded();
+  const updatedAt = Date.now();
+
+  // Local backup is the source of truth and never hits the sync quota.
   try {
-    await writeLinksToArea(dataStorage(), list);
-    await chrome.storage.local.set({ [LINKS_LOCAL_BACKUP_KEY]: list });
+    await chrome.storage.local.set({
+      [LINKS_LOCAL_BACKUP_KEY]: list,
+      [LINKS_LOCAL_BACKUP_META_KEY]: updatedAt
+    });
+  } catch {
+    // ignore; the area write below may still succeed
+  }
+
+  try {
+    await writeLinksToArea(dataStorage(), list, updatedAt);
     await clearLinksStorageWarning();
   } catch (err) {
-    // 主存储写入失败时，至少保住本地副本并让用户看到告警
-    try {
-      await chrome.storage.local.set({ [LINKS_LOCAL_BACKUP_KEY]: list });
-    } catch {
-      // ignore
-    }
     await raiseLinksStorageWarning(err);
     throw err;
   }
@@ -289,10 +337,9 @@ const DEFAULT_SITE_FIX_RULES = [
     blockedRetryDelayMs: 260
   }
 ];
-let actionDefaultTargetCache = ACTION_DEFAULT_TARGET_FALLBACK;
+let actionDefaultTargetCache = "";
 const popupOwnerByWindowId = new Map();
 const popupTargetByWindowId = new Map();
-const popupWindowIdByOwnerTabId = new Map();
 const pipHiddenPopupWindowIdByTabId = new Map();
 const pipHiddenPopupBoundsByTabId = new Map();
 const suppressCollapseForOwnerTabIds = new Set();
@@ -313,7 +360,6 @@ void refreshActionCaches();
 void runFirstRunSyncMigration();
 
 chrome.runtime.onInstalled.addListener(() => {
-  void chrome.contextMenus.removeAll();
   void refreshActionCaches();
   void runFirstRunSyncMigration();
   void initDefaultSiteFixRules();
@@ -321,7 +367,6 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  void chrome.contextMenus.removeAll();
   void refreshActionCaches();
   void runFirstRunSyncMigration();
   void initDefaultSiteFixRules();
@@ -337,13 +382,20 @@ chrome.windows.onRemoved.addListener((windowId) => {
   }
 
   const ownerTabId = popupOwnerByWindowId.get(windowId);
-  if (typeof ownerTabId !== "number") {
+  const wasTracked = typeof ownerTabId === "number" || popupTargetByWindowId.has(windowId);
+  if (!wasTracked) {
     return;
   }
-  popupWindowIdByOwnerTabId.delete(ownerTabId);
+
+  if (typeof ownerTabId === "number") {
+  }
   popupOwnerByWindowId.delete(windowId);
   popupTargetByWindowId.delete(windowId);
   void persistPopupWindowIds();
+
+  if (typeof ownerTabId !== "number") {
+    return;
+  }
 
   if (suppressCollapseForOwnerTabIds.has(ownerTabId)) {
     suppressCollapseForOwnerTabIds.delete(ownerTabId);
@@ -355,17 +407,31 @@ chrome.windows.onRemoved.addListener((windowId) => {
   });
 });
 
+chrome.tabs.onRemoved.addListener((tabId) => {
+  // Owner tab closed: drop popup-window bookkeeping tied to it.
+  let changed = false;
+  for (const [winId, ownerTabId] of popupOwnerByWindowId.entries()) {
+    if (ownerTabId === tabId) {
+      popupOwnerByWindowId.delete(winId);
+      popupTargetByWindowId.delete(winId);
+      changed = true;
+    }
+  }
+  if (pipHiddenPopupWindowIdByTabId.delete(tabId)) {
+    changed = true;
+  }
+  pipHiddenPopupBoundsByTabId.delete(tabId);
+  if (changed) {
+    void persistPopupWindowIds();
+  }
+});
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!info) {
     return;
   }
 
   try {
-    if (info.menuItemId === MENU_OPEN_POPUP) {
-      await openPopupLauncher(tab, "MENU_OPEN_POPUP");
-      return;
-    }
-
     if (info.menuItemId === MENU_PIN_PAGE) {
       const effectiveUrl = String(tab?.url || info.pageUrl || "");
       const effectiveTitle = String(tab?.title || effectiveUrl || "");
@@ -482,13 +548,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
-  if (message?.type === "miniweb-open-action-popup") {
-    void chrome.action.openPopup()
-      .then(() => sendResponse({ ok: true }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
-    return true;
-  }
-
   if (message?.type === "miniweb-show-toast") {
     const senderTab = _sender?.tab;
     const tabId = typeof senderTab?.id === "number" ? senderTab.id : null;
@@ -529,98 +588,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             height: Number(win?.height || 0)
           }
         });
-      })
-      .catch((error) => {
-        sendResponse({ ok: false, error: String(error?.message || error) });
-      });
-    return true;
-  }
-
-  if (message?.type === "miniweb-pip-opened-from-popup") {
-    const senderTab = _sender?.tab;
-    const popupWindowId = typeof senderTab?.windowId === "number" ? senderTab.windowId : null;
-    if (popupWindowId == null || typeof senderTab?.id !== "number") {
-      sendResponse({ ok: false, error: "sender tab unavailable" });
-      return false;
-    }
-
-    const reportedLeft = Number(message?.debugPlacement?.left);
-    const reportedTop = Number(message?.debugPlacement?.top);
-    const reportedWidth = Number(message?.debugPlacement?.width);
-    const reportedHeight = Number(message?.debugPlacement?.height);
-    const pipPlacementValid = (
-      Number.isFinite(reportedLeft)
-      && Number.isFinite(reportedTop)
-      && Number.isFinite(reportedWidth)
-      && Number.isFinite(reportedHeight)
-    );
-
-    // popup's window.screenX/Y as reported by content script
-    const popupScreenX = Number(message?.popupScreenPos?.x);
-    const popupScreenY = Number(message?.popupScreenPos?.y);
-
-    void chrome.windows.get(popupWindowId)
-      .then(async (win) => {
-        if (String(win?.type || "") !== "popup") {
-          sendResponse({ ok: false, error: "sender is not popup window" });
-          return;
-        }
-
-        const popupChromeLeft = Number(win.left || 0);
-        const popupChromeTop = Number(win.top || 0);
-        const calibLeft = (Number.isFinite(popupScreenX)) ? (popupChromeLeft - popupScreenX) : 0;
-        const calibTop = (Number.isFinite(popupScreenY)) ? (popupChromeTop - popupScreenY) : 0;
-
-        if (pipPlacementValid) {
-          const normalizedPlacement = {
-            left: Math.max(0, Math.round(reportedLeft + calibLeft)),
-            top: Math.max(0, Math.round(reportedTop + calibTop)),
-            width: Math.max(1, Math.round(reportedWidth)),
-            height: Math.max(1, Math.round(reportedHeight)),
-            updatedAt: Date.now()
-          };
-          swLog("[MiniWeb][SW][PiP] reported placement", {
-            ...normalizedPlacement,
-            calibLeft,
-            calibTop,
-            popupWindowId,
-            senderTabId: senderTab.id
-          });
-          void chrome.storage.local.set({ [LAST_PIP_PLACEMENT_KEY]: normalizedPlacement }).catch(() => {});
-        }
-
-        pipHiddenPopupBoundsByTabId.set(senderTab.id, {
-          left: popupChromeLeft,
-          top: popupChromeTop,
-          width: Number(win.width || 0),
-          height: Number(win.height || 0)
-        });
-
-        // Hide popup by stacking it exactly behind the PiP window.
-        // PiP is always-on-top, so it fully covers the popup — no visible strip.
-        // If we have calibrated PiP coordinates, move+resize popup to match the PiP rect.
-        // Fallback (no placement data): shrink to minimum size at (0,0).
-        // Two-call pattern required: state and geometry cannot be combined in one update.
-        await chrome.windows.update(popupWindowId, { state: "normal" });
-        if (pipPlacementValid) {
-          await chrome.windows.update(popupWindowId, {
-            left: Math.max(0, Math.round(reportedLeft + calibLeft)),
-            top: Math.max(0, Math.round(reportedTop + calibTop)),
-            width: Math.max(1, Math.round(reportedWidth)),
-            height: Math.max(1, Math.round(reportedHeight)),
-            focused: false
-          });
-        } else {
-          await chrome.windows.update(popupWindowId, {
-            width: 1,
-            height: 1,
-            left: 0,
-            top: 0,
-            focused: false
-          });
-        }
-        pipHiddenPopupWindowIdByTabId.set(senderTab.id, popupWindowId);
-        sendResponse({ ok: true, windowId: popupWindowId });
       })
       .catch((error) => {
         sendResponse({ ok: false, error: String(error?.message || error) });
@@ -920,6 +887,29 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .catch((error) => {
         sendResponse({ ok: false, blockedRetryDelayMs: 260, error: String(error?.message || error) });
       });
+    return true;
+  }
+
+  if (message?.type === "miniweb-probe-url") {
+    const rawUrl = String(message?.url || "");
+    if (!isPinableUrl(rawUrl)) {
+      sendResponse({ ok: false, error: "url not pinable" });
+      return false;
+    }
+
+    void (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2500);
+      try {
+        await fetch(rawUrl, { method: "GET", mode: "no-cors", cache: "no-store", signal: controller.signal });
+        sendResponse({ ok: true, reachable: true });
+      } catch (error) {
+        const isAbort = error?.name === "AbortError";
+        sendResponse({ ok: true, reachable: false, error: isAbort ? "timeout" : String(error?.message || error) });
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
     return true;
   }
 
@@ -1287,14 +1277,35 @@ async function syncSiteCookiesForPip(url, topLevelSiteCandidate = "") {
   };
 }
 
-async function createMenus() {
-  await chrome.contextMenus.removeAll();
+let createMenusInFlight = null;
 
-  await chrome.contextMenus.create({
-    id: MENU_PIN_PAGE,
-    title: t("menuPinPageTitle", undefined, "当前页加入 MiniWeb"),
-    contexts: ["page"]
-  });
+async function createMenus() {
+  if (createMenusInFlight) {
+    return createMenusInFlight;
+  }
+
+  createMenusInFlight = (async () => {
+    try {
+      await chrome.contextMenus.removeAll();
+      await new Promise((resolve) => {
+        chrome.contextMenus.create({
+          id: MENU_PIN_PAGE,
+          title: t("menuPinPageTitle", undefined, "当前页加入 MiniWeb"),
+          contexts: ["page"]
+        }, () => {
+          const err = chrome.runtime.lastError;
+          if (err && !String(err.message || "").includes("duplicate")) {
+            console.warn("[MiniWeb][SW] contextMenus.create failed", err.message);
+          }
+          resolve();
+        });
+      });
+    } finally {
+      createMenusInFlight = null;
+    }
+  })();
+
+  return createMenusInFlight;
 }
 
 async function openPopupLauncher(tab, source) {
@@ -1345,10 +1356,11 @@ async function openPopupLauncherWithTarget(tab, source, targetUrl, options = {})
     newTabId = tabs[0]?.id ?? null;
   }
 
-  if (typeof win.id === "number" && typeof tab?.id === "number") {
-    popupOwnerByWindowId.set(win.id, tab.id);
+  if (typeof win.id === "number") {
     popupTargetByWindowId.set(win.id, safeTarget);
-    popupWindowIdByOwnerTabId.set(tab.id, win.id);
+    if (typeof tab?.id === "number") {
+      popupOwnerByWindowId.set(win.id, tab.id);
+    }
     void persistPopupWindowIds();
   }
 
@@ -1358,10 +1370,18 @@ async function openPopupLauncherWithTarget(tab, source, targetUrl, options = {})
 }
 
 async function persistPopupWindowIds() {
-  const ids = [...popupOwnerByWindowId.keys()].filter((id) => typeof id === "number");
+  const ids = [...popupTargetByWindowId.keys()].filter((id) => typeof id === "number");
   try {
     if (ids.length > 0) {
-      await chrome.storage.session.set({ [SESSION_POPUP_WINDOW_IDS_KEY]: ids });
+      const payload = {};
+      for (const id of ids) {
+        const ownerTabId = popupOwnerByWindowId.get(id);
+        payload[id] = {
+          target: String(popupTargetByWindowId.get(id) || ""),
+          ownerTabId: typeof ownerTabId === "number" ? ownerTabId : null
+        };
+      }
+      await chrome.storage.session.set({ [SESSION_POPUP_WINDOW_IDS_KEY]: payload });
     } else {
       await chrome.storage.session.remove(SESSION_POPUP_WINDOW_IDS_KEY);
     }
@@ -1372,34 +1392,63 @@ async function persistPopupWindowIds() {
 
 async function discoverMiniwebPopupWindowIds() {
   const found = [];
-  try {
-    // Fast path: check session storage for persisted window IDs (survives SW restarts).
-    const sessionResult = await chrome.storage.session.get(SESSION_POPUP_WINDOW_IDS_KEY).catch(() => ({}));
-    const sessionIds = Array.isArray(sessionResult?.[SESSION_POPUP_WINDOW_IDS_KEY])
-      ? sessionResult[SESSION_POPUP_WINDOW_IDS_KEY].filter((id) => typeof id === "number")
-      : [];
 
-    if (sessionIds.length > 0) {
-      for (const winId of sessionIds) {
+  // Fast path: check session storage for persisted window IDs (survives SW restarts).
+  try {
+    const sessionResult = await chrome.storage.session.get(SESSION_POPUP_WINDOW_IDS_KEY).catch(() => ({}));
+    const raw = sessionResult?.[SESSION_POPUP_WINDOW_IDS_KEY];
+    const sessionEntries = [];
+    if (Array.isArray(raw)) {
+      for (const id of raw) {
+        if (typeof id === "number") {
+          sessionEntries.push({ id, target: "", ownerTabId: null });
+        }
+      }
+    } else if (raw && typeof raw === "object") {
+      for (const [key, value] of Object.entries(raw)) {
+        const id = Number(key);
+        if (!Number.isFinite(id)) {
+          continue;
+        }
+        sessionEntries.push({
+          id,
+          target: String(value?.target || ""),
+          ownerTabId: typeof value?.ownerTabId === "number" ? value.ownerTabId : null
+        });
+      }
+    }
+
+    if (sessionEntries.length > 0) {
+      for (const entry of sessionEntries) {
         try {
-          await chrome.windows.get(winId);
-          found.push(winId);
+          await chrome.windows.get(entry.id);
+          found.push(entry.id);
+          if (entry.ownerTabId != null && !popupOwnerByWindowId.has(entry.id)) {
+            popupOwnerByWindowId.set(entry.id, entry.ownerTabId);
+          }
+          if (entry.target && !popupTargetByWindowId.has(entry.id)) {
+            popupTargetByWindowId.set(entry.id, entry.target);
+          }
         } catch {
           // Window no longer exists; skip.
         }
       }
       if (found.length > 0) {
         // Prune stale entries from session.
-        if (found.length !== sessionIds.length) {
-          void chrome.storage.session.set({ [SESSION_POPUP_WINDOW_IDS_KEY]: found }).catch(() => {});
+        if (found.length !== sessionEntries.length) {
+          void persistPopupWindowIds();
         }
         return [...new Set(found)];
       }
       // All session IDs are stale; clear and fall through to message discovery.
       void chrome.storage.session.remove(SESSION_POPUP_WINDOW_IDS_KEY).catch(() => {});
     }
+  } catch {
+    // Session storage may be unavailable; fall through to message discovery.
+  }
 
-    // Slow path: probe all popup windows via content script health-check message.
+  // Slow path: probe all popup windows via content script health-check message.
+  try {
     const popupWindows = await chrome.windows.getAll({ populate: true, windowTypes: ["popup"] });
     for (const win of popupWindows) {
       const windowId = typeof win?.id === "number" ? win.id : null;
@@ -1424,35 +1473,62 @@ async function discoverMiniwebPopupWindowIds() {
       }
     }
   } catch {
-    return [];
+    // Ignore probing failures; return whatever the fast path found.
   }
   return [...new Set(found)];
 }
 
 async function reuseExistingPopupLauncher(tab, targetUrl, popupWidth, popupHeight, placement, shouldFocusPopup = true, preservePlacement = false) {
-  const trackedWindowIds = [...popupOwnerByWindowId.keys()].filter((id) => typeof id === "number");
+  const trackedWindowIds = [...popupTargetByWindowId.keys()].filter((id) => typeof id === "number");
   const discoveredWindowIds = await discoverMiniwebPopupWindowIds();
   const candidateWindowIds = [...new Set([...trackedWindowIds, ...discoveredWindowIds])];
   if (candidateWindowIds.length === 0) {
     return false;
   }
 
-  const primaryWindowId = candidateWindowIds[0];
-  const staleWindowIds = candidateWindowIds.slice(1);
+  let primaryWindowId = null;
+  let primaryWindow = null;
+  const deadWindowIds = [];
 
+  for (const candidateId of candidateWindowIds) {
+    try {
+      const candidateWindow = await chrome.windows.get(candidateId, { populate: true });
+      primaryWindowId = candidateId;
+      primaryWindow = candidateWindow;
+      break;
+    } catch {
+      deadWindowIds.push(candidateId);
+    }
+  }
+
+  for (const deadId of deadWindowIds) {
+    popupOwnerByWindowId.delete(deadId);
+    popupTargetByWindowId.delete(deadId);
+  }
+
+  if (primaryWindow == null || typeof primaryWindowId !== "number") {
+    void persistPopupWindowIds();
+    return false;
+  }
+
+  const staleWindowIds = candidateWindowIds.filter((id) => id !== primaryWindowId);
   for (const staleId of staleWindowIds) {
     const staleOwnerTabId = popupOwnerByWindowId.get(staleId);
     if (typeof staleOwnerTabId === "number") {
       suppressCollapseForOwnerTabIds.add(staleOwnerTabId);
     }
-    await chrome.windows.remove(staleId).catch(() => {});
+    try {
+      await chrome.windows.remove(staleId);
+    } catch {
+      // Window already gone; make sure the mapping is not left behind.
+      popupOwnerByWindowId.delete(staleId);
+      popupTargetByWindowId.delete(staleId);
+    }
   }
 
   try {
-    const primaryWindow = await chrome.windows.get(primaryWindowId, { populate: true });
     const existingOwnerTabId = popupOwnerByWindowId.get(primaryWindowId);
     if (typeof existingOwnerTabId === "number") {
-      popupWindowIdByOwnerTabId.delete(existingOwnerTabId);
     }
 
     const tabId = primaryWindow.tabs?.[0]?.id;
@@ -1485,7 +1561,6 @@ async function reuseExistingPopupLauncher(tab, targetUrl, popupWidth, popupHeigh
 
     if (typeof tab?.id === "number") {
       popupOwnerByWindowId.set(primaryWindowId, tab.id);
-      popupWindowIdByOwnerTabId.set(tab.id, primaryWindowId);
     }
     popupTargetByWindowId.set(primaryWindowId, targetUrl);
     void persistPopupWindowIds();
@@ -1743,7 +1818,7 @@ async function toggleMiniwebBarByShortcut(options = {}) {
 
 async function hasAnyPopupWindowForShortcut() {
   try {
-    const trackedWindowIds = [...popupOwnerByWindowId.keys()].filter((id) => typeof id === "number");
+    const trackedWindowIds = [...popupTargetByWindowId.keys()].filter((id) => typeof id === "number");
     const discoveredWindowIds = await discoverMiniwebPopupWindowIds();
     const candidateWindowIds = [...new Set([...trackedWindowIds, ...discoveredWindowIds])];
     if (candidateWindowIds.length === 0) {
@@ -1768,7 +1843,7 @@ async function hasAnyPopupWindowForShortcut() {
 
 async function hasFocusedPopupWindowForShortcut() {
   try {
-    const trackedWindowIds = [...popupOwnerByWindowId.keys()].filter((id) => typeof id === "number");
+    const trackedWindowIds = [...popupTargetByWindowId.keys()].filter((id) => typeof id === "number");
     const discoveredWindowIds = await discoverMiniwebPopupWindowIds();
     const candidateWindowIds = [...new Set([...trackedWindowIds, ...discoveredWindowIds])];
     if (candidateWindowIds.length === 0) {
@@ -1795,7 +1870,7 @@ async function hasFocusedPopupWindowForShortcut() {
 
 async function focusAnyPopupWindowForShortcut() {
   try {
-    const trackedWindowIds = [...popupOwnerByWindowId.keys()].filter((id) => typeof id === "number");
+    const trackedWindowIds = [...popupTargetByWindowId.keys()].filter((id) => typeof id === "number");
     const discoveredWindowIds = await discoverMiniwebPopupWindowIds();
     const candidateWindowIds = [...new Set([...trackedWindowIds, ...discoveredWindowIds])];
 
@@ -1855,6 +1930,8 @@ async function ensureEmbeddingRules(url) {
     return;
   }
 
+  await ensureSyncPrefLoaded();
+
   const hostname = new URL(url).hostname;
   const nextHosts = new Set([hostname]);
   const rootDomain = getRootDomainForRules(hostname);
@@ -1873,6 +1950,11 @@ async function ensureEmbeddingRules(url) {
       hosts.push(item);
       changed = true;
     }
+  }
+
+  if (hosts.length > MAX_EMBED_RULE_HOSTS) {
+    hosts.splice(0, hosts.length - MAX_EMBED_RULE_HOSTS);
+    changed = true;
   }
 
   if (changed) {
@@ -1976,7 +2058,11 @@ function getRootDomainForRules(hostname) {
   }
 
   // Simple and pragmatic root extraction for common domains.
-  return `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return `${parts[parts.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
 }
 
 function resolveLauncherTarget(url) {
@@ -1994,21 +2080,6 @@ async function shouldDoubleOpenTarget(url) {
 
 function delayMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, Number(ms) || 0));
-}
-
-async function enableOverlayMode(tab) {
-  await dataStorage().set({ [OVERLAY_ENABLED_KEY]: true });
-
-  if (!tab?.id) {
-    return;
-  }
-
-  try {
-    await chrome.tabs.sendMessage(tab.id, { type: "miniweb-overlay-enable" });
-  } catch (error) {
-    // Content script may not be ready yet on some pages.
-    swLog("MiniWeb overlay message skipped", error);
-  }
 }
 
 async function pinCurrentPage(tab) {
@@ -2104,57 +2175,71 @@ async function showPageToast(tabId, message, isError) {
   // If script injection is not available (e.g. chrome://), skip toast fallback.
 }
 
+let linksMutationQueue = Promise.resolve();
+
+function withLinksMutation(fn) {
+  const run = linksMutationQueue.then(fn, fn);
+  linksMutationQueue = run.then(() => {}, () => {});
+  return run;
+}
+
 async function upsertPinnedLink(record) {
-  const links = await readPinnedLinks();
-  const withoutSame = links.filter((item) => item && item.url !== record.url);
-  withoutSame.push(record);
-  await writePinnedLinks(withoutSame);
-  return withoutSame;
+  return withLinksMutation(async () => {
+    const links = await readPinnedLinks();
+    const withoutSame = links.filter((item) => item && item.url !== record.url);
+    withoutSame.push(record);
+    await writePinnedLinks(withoutSame);
+    return withoutSame;
+  });
 }
 
 async function deletePinnedLinkByUrl(url) {
-  const links = await readPinnedLinks();
-  const next = links.filter((item) => item && item.url !== url);
-  await writePinnedLinks(next);
-  return next;
+  return withLinksMutation(async () => {
+    const links = await readPinnedLinks();
+    const next = links.filter((item) => item && item.url !== url);
+    await writePinnedLinks(next);
+    return next;
+  });
 }
 
 async function reorderPinnedLinksByUrls(orderedUrls) {
-  const links = await readPinnedLinks();
-  const linkByUrl = new Map();
+  return withLinksMutation(async () => {
+    const links = await readPinnedLinks();
+    const linkByUrl = new Map();
 
-  for (const item of links) {
-    if (item && isPinableUrl(String(item.url || "")) && !linkByUrl.has(item.url)) {
-      linkByUrl.set(item.url, item);
+    for (const item of links) {
+      if (item && isPinableUrl(String(item.url || "")) && !linkByUrl.has(item.url)) {
+        linkByUrl.set(item.url, item);
+      }
     }
-  }
 
-  const used = new Set();
-  const next = [];
+    const used = new Set();
+    const next = [];
 
-  for (const url of orderedUrls) {
-    if (used.has(url)) {
-      continue;
+    for (const url of orderedUrls) {
+      if (used.has(url)) {
+        continue;
+      }
+      const hit = linkByUrl.get(url);
+      if (!hit) {
+        continue;
+      }
+      used.add(url);
+      next.push(hit);
     }
-    const hit = linkByUrl.get(url);
-    if (!hit) {
-      continue;
-    }
-    used.add(url);
-    next.push(hit);
-  }
 
-  for (const item of links) {
-    const url = String(item?.url || "");
-    if (!url || used.has(url)) {
-      continue;
+    for (const item of links) {
+      const url = String(item?.url || "");
+      if (!url || used.has(url)) {
+        continue;
+      }
+      used.add(url);
+      next.push(item);
     }
-    used.add(url);
-    next.push(item);
-  }
 
-  await writePinnedLinks(next);
-  return next;
+    await writePinnedLinks(next);
+    return next;
+  });
 }
 
 function isPinableUrl(url) {

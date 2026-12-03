@@ -28,6 +28,27 @@ MiniWeb - Notes for Certification
 - No built-in ads SDK or telemetry upload is used for core operation.
 
 6) Submission context
-- Submission type: initial release.
-- Version: 1.0.0.
-- Debug-only permissions/listeners were removed before submission; permission scope was minimized for production use.
+- Submission type: update release (replaces 1.1.0).
+- Version: 1.2.0.
+- Permissions are unchanged from the previously approved 1.1.0 release. The
+  "permissions", "host_permissions", "content_scripts" and
+  "web_accessible_resources" blocks are byte-for-byte identical; only the
+  "version" string changed. Installed users are not asked to re-approve anything.
+- Debug-only permissions/listeners were removed before submission; permission
+  scope was minimized for production use.
+
+7) Changes in this update (1.2.0)
+- Fixed a cold-start defect where the first activation opened a second window;
+  the existing mini window is now reused on every later activation.
+- Fixed a startup race that made the first activation open a blank default page
+  instead of the user's first pinned link.
+- Pinned link ordering is now persisted reliably. The extension keeps a local
+  copy as the source of truth and only treats browser-sync storage as a mirror,
+  so a full sync quota no longer silently discards reordering.
+- Dragging an icon into the gap between two icons now registers the new position
+  instead of being ignored.
+- "Open in always-on-top window" now renders the page directly inside the popup
+  document; when a site cannot be embedded the user gets a one-click fallback
+  button that opens it in a normal window.
+- Removed three obsolete overlay scripts that were no longer referenced by the
+  manifest.

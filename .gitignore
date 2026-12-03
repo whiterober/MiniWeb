@@ -12,3 +12,6 @@ Thumbs.db
 
 # Notes and markdown docs (per user request)
 *.md
+# Local backups and scratch space
+bak/
+tmp/
