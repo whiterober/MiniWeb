@@ -692,6 +692,42 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === "miniweb-set-link-icon-invert") {
+    const targetUrl = String(message?.url || "");
+    const rawMode = String(message?.mode || "").toLowerCase();
+    const mode = rawMode === "on" || rawMode === "off" ? rawMode : "auto";
+    if (!isPinableUrl(targetUrl)) {
+      sendResponse({ ok: false, error: "url not pinable" });
+      return false;
+    }
+
+    void withLinksMutation(async () => {
+      const links = await readPinnedLinks();
+      let touched = false;
+      const next = links.map((item) => {
+        if (!item || item.url !== targetUrl) {
+          return item;
+        }
+        touched = true;
+        const updated = { ...item };
+        if (mode === "auto") {
+          delete updated.iconInvert;
+        } else {
+          updated.iconInvert = mode;
+        }
+        return updated;
+      });
+      if (!touched) {
+        return { ok: false, error: "link not found", links };
+      }
+      await writePinnedLinks(next);
+      return { ok: true, links: next };
+    })
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+
   if (message?.type === "miniweb-delete-active-tab") {
     void chrome.tabs.query({ active: true, lastFocusedWindow: true })
       .then(async (tabs) => {
@@ -2186,8 +2222,13 @@ function withLinksMutation(fn) {
 async function upsertPinnedLink(record) {
   return withLinksMutation(async () => {
     const links = await readPinnedLinks();
+    const previous = links.find((item) => item && item.url === record.url);
+    const merged = { ...record };
+    if (previous && previous.iconInvert) {
+      merged.iconInvert = previous.iconInvert;
+    }
     const withoutSame = links.filter((item) => item && item.url !== record.url);
-    withoutSame.push(record);
+    withoutSame.push(merged);
     await writePinnedLinks(withoutSame);
     return withoutSame;
   });

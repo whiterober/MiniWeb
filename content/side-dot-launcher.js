@@ -1812,7 +1812,7 @@
         index += 1;
         img.src = candidates[index] || DEFAULT_ICON;
       });
-      attachAutoInvertForDarkIcon(img);
+      attachAutoInvertForDarkIcon(img, link);
 
       btn.appendChild(img);
       let pointerDownAt = 0;
@@ -2124,10 +2124,25 @@
   }
 
   function createLinksFingerprint(list) {
-    return list.map((item) => `${item.url}|${item.title}|${item.faviconUrl}`).join("\n");
+    return list.map((item) => `${item.url}|${item.title}|${item.faviconUrl}|${item.iconInvert || "auto"}`).join("\n");
   }
 
-  function attachAutoInvertForDarkIcon(imgEl) {
+  function resolveIconInvertMode(link) {
+    const mode = String(link?.iconInvert || "").toLowerCase();
+    return mode === "on" || mode === "off" ? mode : "auto";
+  }
+
+  function attachAutoInvertForDarkIcon(imgEl, link) {
+    const invertMode = resolveIconInvertMode(link);
+    if (invertMode === "on") {
+      imgEl.style.filter = "invert(1)";
+      return;
+    }
+    if (invertMode === "off") {
+      imgEl.style.filter = "";
+      return;
+    }
+
     const detectAndApply = () => {
       const src = String(imgEl.currentSrc || imgEl.src || "");
       if (!src) {
@@ -2259,7 +2274,8 @@
       .map((item) => ({
         title: String(item.title || item.url || ""),
         url: String(item.url || ""),
-        faviconUrl: String(item.faviconUrl || "")
+        faviconUrl: String(item.faviconUrl || ""),
+        ...(item.iconInvert === "on" || item.iconInvert === "off" ? { iconInvert: item.iconInvert } : {})
       }))
       .filter((item) => /^https?:\/\//.test(item.url));
   }

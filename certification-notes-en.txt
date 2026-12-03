@@ -29,8 +29,8 @@ MiniWeb - Notes for Certification
 
 6) Submission context
 - Submission type: update release (replaces 1.1.0).
-- Version: 1.2.0.
-- Permissions are unchanged from the previously approved 1.1.0 release. The
+- Version: 1.3.1.
+- Permissions are unchanged from the previously approved 1.1.0/1.2.0 releases. The
   "permissions", "host_permissions", "content_scripts" and
   "web_accessible_resources" blocks are byte-for-byte identical; only the
   "version" string changed. Installed users are not asked to re-approve anything.
@@ -52,3 +52,17 @@ MiniWeb - Notes for Certification
   button that opens it in a normal window.
 - Removed three obsolete overlay scripts that were no longer referenced by the
   manifest.
+
+8) Changes in 1.3.0
+- Added a per-link icon appearance setting on the options page. Each pinned
+  icon can be set to automatic (default), always inverted, or never inverted.
+  The automatic behaviour is unchanged; the new setting only overrides it
+  for the icons a user chooses, which helps with logos that are hard to see
+  against the icon bar background.
+- Pinning an already pinned page again no longer resets that page's icon
+  appearance setting.
+
+9) Changes in 1.3.1
+- The per-link icon appearance setting now falls back to a direct local
+  write when the background worker does not answer within a few seconds,
+  so the setting is never lost right after the extension is reloaded.

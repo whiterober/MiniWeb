@@ -1015,7 +1015,8 @@
               return "";
             }
           })(),
-          createdAt: Number(item.createdAt) || Date.now()
+          createdAt: Number(item.createdAt) || Date.now(),
+          ...(item.iconInvert === "on" || item.iconInvert === "off" ? { iconInvert: item.iconInvert } : {})
         }));
       if (cleaned.length === 0) { throw new Error(t("optionsImportEmpty", undefined, "文件中没有有效页面")); }
       await writeLinksToArea(dataStorage(), cleaned);
@@ -1027,6 +1028,171 @@
       setBackupStatus(t("optionsImportDone", [String(cleaned.length)], `已恢复 ${cleaned.length} 个页面`), "ok");
     } catch (error) {
       setBackupStatus(t("optionsImportFailed", [String(error?.message || error)], `导入失败：${String(error?.message || error)}`), "error");
+    }
+  }
+
+  // ===== 图标反色 =====
+  const iconInvertListEl = document.getElementById("iconInvertList");
+  const iconInvertEmptyEl = document.getElementById("iconInvertEmpty");
+  const iconInvertStatusEl = document.getElementById("iconInvertStatus");
+  const ICON_INVERT_OPTIONS = [
+    { value: "auto", label: "跟随自动" },
+    { value: "on", label: "强制反色" },
+    { value: "off", label: "强制不反色" }
+  ];
+
+  function setIconInvertStatus(text, kind) {
+    if (!iconInvertStatusEl) {
+      return;
+    }
+    iconInvertStatusEl.textContent = text || "";
+    iconInvertStatusEl.dataset.kind = kind || "";
+  }
+
+  function buildFaviconUrlForOptions(url) {
+    try {
+      const base = chrome.runtime.getURL("/_favicon/");
+      const query = new URLSearchParams({ pageUrl: String(url), size: "32" });
+      return `${base}?${query.toString()}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function resolveIconInvert(link) {
+    const mode = String(link?.iconInvert || "").toLowerCase();
+    return mode === "on" || mode === "off" ? mode : "auto";
+  }
+
+  async function persistIconInvert(url, mode) {
+    // Prefer routing through the service worker so its links lock serializes
+    // writes. Fall back to a direct write when the worker does not answer
+    // (older worker instance still running after a reload, or closed channel).
+    const viaWorker = await new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        resolve(value);
+      };
+      const timer = window.setTimeout(() => finish({ ok: false, error: "timeout" }), 3000);
+      try {
+        chrome.runtime.sendMessage({ type: "miniweb-set-link-icon-invert", url, mode }, (response) => {
+          window.clearTimeout(timer);
+          void chrome.runtime.lastError;
+          finish(response || { ok: false, error: "no response" });
+        });
+      } catch (error) {
+        window.clearTimeout(timer);
+        finish({ ok: false, error: String(error) });
+      }
+    });
+    if (viaWorker?.ok) {
+      return viaWorker.links || [];
+    }
+
+    const links = await readLinksFromArea(dataStorage());
+    let touched = false;
+    const next = links.map((item) => {
+      if (!item || item.url !== url) {
+        return item;
+      }
+      touched = true;
+      const updated = { ...item };
+      if (mode === "auto") {
+        delete updated.iconInvert;
+      } else {
+        updated.iconInvert = mode;
+      }
+      return updated;
+    });
+    if (!touched) {
+      throw new Error(viaWorker?.error || "link not found");
+    }
+    await writeLinksToArea(dataStorage(), next);
+    try {
+      await chrome.storage.local.set({ pinnedLinksLocalBackupV1: next });
+    } catch {
+      // ignore local backup failure
+    }
+    return next;
+  }
+
+  function renderIconInvertRow(link) {
+    const row = document.createElement("li");
+    row.className = "icon-invert-row";
+    row.dataset.url = link.url;
+
+    const preview = document.createElement("img");
+    preview.className = "icon-invert-preview";
+    preview.alt = "";
+    preview.src = String(link.faviconUrl || "") || buildFaviconUrlForOptions(link.url);
+    row.appendChild(preview);
+
+    const titleEl = document.createElement("span");
+    titleEl.className = "icon-invert-title";
+    titleEl.textContent = String(link.title || link.url);
+    titleEl.title = String(link.url);
+    row.appendChild(titleEl);
+
+    const select = document.createElement("select");
+    select.className = "icon-invert-select";
+    select.setAttribute("aria-label", `图标反色：${String(link.title || link.url)}`);
+    ICON_INVERT_OPTIONS.forEach((option) => {
+      const opt = document.createElement("option");
+      opt.value = option.value;
+      opt.textContent = option.label;
+      select.appendChild(opt);
+    });
+    select.value = resolveIconInvert(link);
+    select.addEventListener("change", () => {
+      const mode = select.value;
+      select.disabled = true;
+      void persistIconInvert(link.url, mode)
+        .then(() => {
+          if (mode === "on") {
+            preview.style.filter = "invert(1)";
+          } else if (mode === "off") {
+            preview.style.filter = "";
+          } else {
+            preview.style.filter = "";
+          }
+          setIconInvertStatus("已保存", "ok");
+          window.setTimeout(() => setIconInvertStatus(""), 1600);
+        })
+        .catch((error) => {
+          setIconInvertStatus(`保存失败：${String(error?.message || error)}`, "error");
+          select.value = resolveIconInvert(link);
+        })
+        .finally(() => {
+          select.disabled = false;
+        });
+    });
+    row.appendChild(select);
+
+    preview.style.filter = resolveIconInvert(link) === "on" ? "invert(1)" : "";
+    return row;
+  }
+
+  async function loadIconInvertList() {
+    if (!iconInvertListEl) {
+      return;
+    }
+    let links = [];
+    try {
+      links = await readLinksFromArea(dataStorage());
+    } catch {
+      links = [];
+    }
+    const valid = links.filter((item) => item && /^https?:\/\//.test(String(item.url || "")));
+    iconInvertListEl.textContent = "";
+    valid.forEach((link) => {
+      iconInvertListEl.appendChild(renderIconInvertRow(link));
+    });
+    if (iconInvertEmptyEl) {
+      iconInvertEmptyEl.hidden = valid.length > 0;
     }
   }
 
@@ -1064,4 +1230,5 @@
   applyStaticI18n();
   void loadRules();
   void loadSyncPref();
+  void loadIconInvertList();
 })();
