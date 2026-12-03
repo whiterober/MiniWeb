@@ -248,6 +248,44 @@
     return _syncEnabled ? chrome.storage.sync : chrome.storage.local;
   }
 
+  // The service worker treats chrome.storage.local as the authoritative store and
+  // browser sync as a best-effort mirror. Reading the option page from a single
+  // area made the list look empty whenever the mirror was stale or over quota, so
+  // display/export use the same local-first rule.
+  async function readLinksForDisplay() {
+    let localLinks = [];
+    try {
+      localLinks = await readLinksFromArea(chrome.storage.local);
+    } catch {
+      localLinks = [];
+    }
+    if (Array.isArray(localLinks) && localLinks.length > 0) {
+      return localLinks;
+    }
+    try {
+      const syncLinks = await readLinksFromArea(chrome.storage.sync);
+      return Array.isArray(syncLinks) ? syncLinks : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function writeLinksAuthoritative(list) {
+    await writeLinksToArea(chrome.storage.local, list);
+    try {
+      await chrome.storage.local.set({ pinnedLinksLocalBackupV1: list });
+    } catch {
+      // ignore local backup failure
+    }
+    if (_syncEnabled) {
+      try {
+        await writeLinksToArea(chrome.storage.sync, list);
+      } catch {
+        // sync is a mirror only; a quota failure must not lose the local write
+      }
+    }
+  }
+
   // 工具函数
   function setStatus(text, type) {
     statusEl.textContent = String(text || "");
@@ -979,7 +1017,7 @@
 
   async function exportPinnedLinks() {
     try {
-      const links = await readLinksFromArea(dataStorage());
+      const links = await readLinksForDisplay();
       const blob = new Blob([JSON.stringify(links, null, 1)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
@@ -1019,12 +1057,7 @@
           ...(item.iconInvert === "on" || item.iconInvert === "off" ? { iconInvert: item.iconInvert } : {})
         }));
       if (cleaned.length === 0) { throw new Error(t("optionsImportEmpty", undefined, "文件中没有有效页面")); }
-      await writeLinksToArea(dataStorage(), cleaned);
-      try {
-        await chrome.storage.local.set({ pinnedLinksLocalBackupV1: cleaned });
-      } catch {
-        // ignore
-      }
+      await writeLinksAuthoritative(cleaned);
       setBackupStatus(t("optionsImportDone", [String(cleaned.length)], `已恢复 ${cleaned.length} 个页面`), "ok");
     } catch (error) {
       setBackupStatus(t("optionsImportFailed", [String(error?.message || error)], `导入失败：${String(error?.message || error)}`), "error");
@@ -1093,7 +1126,7 @@
       return viaWorker.links || [];
     }
 
-    const links = await readLinksFromArea(dataStorage());
+    const links = await readLinksForDisplay();
     let touched = false;
     const next = links.map((item) => {
       if (!item || item.url !== url) {
@@ -1111,12 +1144,7 @@
     if (!touched) {
       throw new Error(viaWorker?.error || "link not found");
     }
-    await writeLinksToArea(dataStorage(), next);
-    try {
-      await chrome.storage.local.set({ pinnedLinksLocalBackupV1: next });
-    } catch {
-      // ignore local backup failure
-    }
+    await writeLinksAuthoritative(next);
     return next;
   }
 
@@ -1128,7 +1156,7 @@
     const preview = document.createElement("img");
     preview.className = "icon-invert-preview";
     preview.alt = "";
-    preview.src = String(link.faviconUrl || "") || buildFaviconUrlForOptions(link.url);
+    preview.src = buildFaviconUrlForOptions(link.url);
     row.appendChild(preview);
 
     const titleEl = document.createElement("span");
@@ -1182,7 +1210,7 @@
     }
     let links = [];
     try {
-      links = await readLinksFromArea(dataStorage());
+      links = await readLinksForDisplay();
     } catch {
       links = [];
     }
