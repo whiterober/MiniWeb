@@ -12,6 +12,8 @@ Thumbs.db
 
 # Notes and markdown docs (per user request)
 *.md
+# 发布流程文档需要入库，供跨机器查阅
+!docs/RELEASE.md
 # Local backups and scratch space
 bak/
 tmp/
