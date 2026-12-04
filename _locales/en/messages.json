@@ -108,6 +108,7 @@
   "optionsRuleSelectorsPlaceholder": { "message": "One per line, e.g.\\n.main-header\\napp-header" },
   "optionsRuleAdvancedSummary": { "message": "Advanced options" },
   "optionsRuleObserver": { "message": "Enable MutationObserver re-apply styles for dynamic pages" },
+  "optionsRuleShadowDom": { "message": "Traverse Shadow DOM (required for Web Components pages)" },
   "optionsRuleForceFloating": { "message": "Always use floating icon bar (fixed)" },
   "optionsRuleNoMainframe": { "message": "Direct open mode (no main frame header rewrite)" },
   "optionsRuleDisableContextPip": { "message": "Disable right-click PiP on icon" },

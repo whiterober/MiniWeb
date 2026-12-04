@@ -769,7 +769,7 @@
           <div class="adv-card-body">
             <label class="checkbox-row">
               <input type="checkbox" class="rule-shadow-dom" ${rule.useForEachRoot ? "checked" : ""}>
-              ${escHtml(t("optionsRuleObserver", undefined, "MutationObserver 自动补样式（页面动态加载时仍持续生效）"))}
+              ${escHtml(t("optionsRuleShadowDom", undefined, "遍历 Shadow DOM（页面用 Web Components 时必须勾选）"))}
             </label>
             <label class="checkbox-row">
               <input type="checkbox" class="rule-observer" ${rule.useObserver ? "checked" : ""}>

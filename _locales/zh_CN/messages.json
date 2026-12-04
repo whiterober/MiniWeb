@@ -108,6 +108,7 @@
   "optionsRuleSelectorsPlaceholder": { "message": "每行一个，如：\\n.main-header\\napp-header" },
   "optionsRuleAdvancedSummary": { "message": "高级选项" },
   "optionsRuleObserver": { "message": "MutationObserver 自动补样式（页面动态加载时仍持续生效）" },
+  "optionsRuleShadowDom": { "message": "遍历 Shadow DOM（页面用 Web Components 时必须勾选）" },
   "optionsRuleForceFloating": { "message": "图标栏始终使用浮层样式（fixed）" },
   "optionsRuleNoMainframe": { "message": "直接打开模式（主框架不改写请求/响应头）" },
   "optionsRuleDisableContextPip": { "message": "禁用图标右键打开 PiP（右键仅提示，不执行）" },
